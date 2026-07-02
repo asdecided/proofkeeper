@@ -103,6 +103,10 @@ export type { PageObservation, PageMonitor } from "./agent/observe.js";
 export { loadExtension, extensionIdFromUrl } from "./agent/extension.js";
 export type { LoadedExtension } from "./agent/extension.js";
 
+// Regression triage — stale test or broken product (roadmap: regression-triage).
+export { runTriage, resolveVerifier, TriageInputError } from "./triage/triage.js";
+export type { TriageDeps, TriageOptions, TriageResult, TriageVerdict } from "./triage/triage.js";
+
 // The drive's trust boundary — egress policy and observation redaction.
 export { buildPolicy, urlRefusal, callRefusal, SHELL_TOOL_NAMES } from "./agent/policy.js";
 export type { EgressPolicy } from "./agent/policy.js";
