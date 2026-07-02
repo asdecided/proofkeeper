@@ -54,6 +54,7 @@ jobs:
           tests/terminal.integration.test.ts
           tests/http.integration.test.ts
           tests/qa.integration.test.ts
+          tests/triage.integration.test.ts
           tests/plan.integration.test.ts
           tests/observe.integration.test.ts
           tests/extension.integration.test.ts
