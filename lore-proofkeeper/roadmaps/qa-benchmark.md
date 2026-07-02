@@ -17,16 +17,31 @@ type: roadmap
 - The benchmark doubles as the public launch artifact (Show HN) and as a
   regression harness for Proofkeeper itself: a change that drops the
   verified rate on the benchmark apps is visible before release.
+- The benchmark is **agent-agnostic** by construction: it is a property of the
+  corpora, sample apps, and deterministic scoring — runnable against any
+  autonomous-QA agent — with Proofkeeper as the reference agent. An industry
+  benchmark Proofkeeper wins carries more weight than a product's own
+  marketing page.
 
 ## Initiatives
 
 ### Benchmark harness
 
-A runner that takes (sample app, corpus, model config), runs `proofkeeper qa`
-per capability, and emits a machine-readable result: verified/unverified per
-capability, fidelity pass-rates, tokens in/out (already measured per drive),
-and wall-clock. Deterministic re-scoring from recorded results, so publishing
-never requires re-spending tokens.
+A runner that takes (sample app, corpus, agent config), runs the agent —
+`proofkeeper qa` as the reference — per capability, and emits a
+machine-readable result: verified/unverified per capability, fidelity
+pass-rates, tokens in/out (already measured per drive), and wall-clock.
+Deterministic re-scoring from recorded results, so publishing never requires
+re-spending tokens.
+
+The harness, sample apps, corpora, and results page live in
+`itsthelore/rac-benchmarks` as a subdir member (`autonomousqa/`, alongside
+`decisiongrounding/`), per the engine's repository-topology decision
+(ADR-092: one repo per concern, subdir per member — benchmarks are the named
+example). The benchmark is a thin consumer of two published contracts — the
+Proofkeeper CLI (npm) and `rac export --graph` — so it belongs to the
+benchmarks concern, not to either product's source. Proofkeeper's own repo
+keeps only the release-gate hook that runs the pinned benchmark.
 
 ### Sample apps and corpora
 
@@ -58,6 +73,11 @@ publishing the same benchmark across several providers.
   measures the agent loop, not app complexity records.
 - Publishing honest unverified rates (not 100%) is a credibility feature, not
   a marketing liability.
+- `rac-benchmarks` remains the benchmarks-concern home (ADR-092), and the
+  benchmark consumes Proofkeeper and rac only through their published
+  contracts — the npm package and the graph export — never repo internals.
+- Benchmark apps freeze on their own cadence, independent of Proofkeeper's
+  CalVer line; the Proofkeeper release gate pins a benchmark version.
 
 ## Risks
 
