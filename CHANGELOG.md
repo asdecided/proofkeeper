@@ -14,6 +14,15 @@ match exactly, or the workflow fails the publish.
 
 ## Unreleased
 
+- **Triage a failing test: stale test or broken product.** New `proofkeeper
+  triage` command — when a `## Verified By` test goes red, it confirms the
+  failure, re-drives the capability against the requirement, and adjudicates:
+  **stale test** (exit 0 — the capability still verifies; a stable repair
+  candidate is compiled), **product regression** (exit 1 — the requirement's
+  outcomes could not be driven, with the reason as evidence), or
+  **inconclusive** (exit 3 — infrastructure noise, never a guessed verdict).
+  `--json` emits the machine contract; regressions feed failure-learning.
+
 - **The drive has a trust boundary.** Everything the model observes is content
   from the product under test — untrusted input. The loop now enforces a policy
   on the model's tool calls: the **shell is off by default** (`run_command`

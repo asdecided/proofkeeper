@@ -107,6 +107,22 @@ OPENAI_API_KEY=… GITHUB_TOKEN=… proofkeeper qa \
 
 `proofkeeper qa` (alias `verify`) runs the whole loop for one capability: pick → drive → compile → fidelity → run → optionally propose the write-back. With `--config` it scopes to a pull request, driving every capability the changed files touch — concurrently, context-isolated — and posting one comment that updates in place. `--plan` has the model write a test plan first.
 
+## Triage a failing test
+
+When a committed `## Verified By` test goes red, the question that matters is *which thing broke*. Because the requirement is ground truth, Proofkeeper can adjudicate:
+
+```bash
+proofkeeper triage --corpus path/to/rac/ --capability REQ-CHECKOUT --url http://localhost:3000/
+```
+
+It re-runs the failing spec to confirm, re-drives the capability against the requirement, and issues a verdict — the exit code is the contract:
+
+- **`0` — stale test.** The capability still verifies; the UI moved under the spec. A stable repair candidate is compiled and its path printed (an automated repair PR is planned).
+- **`1` — product regression.** The requirement's outcomes could no longer be driven; the reason (the model's honest give-up) is the evidence.
+- **`3` — inconclusive.** Infrastructure got in the way (model outage, runner errors, an unstable repair) — never a guessed verdict.
+
+`--json` emits the machine-readable verdict for CI. Agents without a requirements corpus can update a broken test or escalate it — they can't tell you whether the product still does what it's supposed to.
+
 ## Bring your own model
 
 No model is bundled. Two adapters cover most providers; the `ModelClient` interface covers the rest.
