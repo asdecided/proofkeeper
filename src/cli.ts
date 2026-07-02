@@ -30,6 +30,7 @@ import { GitHubRestGateway } from "./writeback/gateways/github-rest.js";
 import { GitHubWriteBackProposer, type WriteBackProposer } from "./writeback/proposer.js";
 import { renderScopedQaComment, upsertComment, SCOPED_QA_MARKER, type ScopedQaCommentInput, type ScopedQaCommentRow } from "./writeback/comment.js";
 import { scaffoldConfig, renderScaffoldedConfig } from "./scaffold/scaffold.js";
+import { runTriage, TriageInputError, type TriageDeps, type TriageResult } from "./triage/triage.js";
 
 import { execFile } from "node:child_process";
 import { readFile, writeFile, stat } from "node:fs/promises";
@@ -41,6 +42,8 @@ const execFileAsync = promisify(execFile);
 const EXIT_OK = 0;
 const EXIT_UNVERIFIED = 1;
 const EXIT_USAGE = 2;
+/** Triage could not reach a confident verdict (infra failure, unstable repair). */
+const EXIT_INCONCLUSIVE = 3;
 
 const USAGE = `proofkeeper — autonomous verification for the Lore family
 
@@ -50,6 +53,8 @@ Usage:
   proofkeeper qa (--graph-file <path> | --corpus <dir>) --url <url> [options]
   proofkeeper qa (--graph-file <path> | --corpus <dir>) --config <path>
                  (--changed <files> | --base-ref <ref>) [options]
+  proofkeeper triage (--graph-file <path> | --corpus <dir>) --capability <id>
+                 --url <url> [options]
   proofkeeper --help
 
 Commands:
@@ -61,6 +66,11 @@ Commands:
               (optionally) propose the Verified By write-back. Alias: verify.
               With --config, scope to a change: drive every unverified capability
               the changed files touch and post the evidence to a pull request.
+  triage      Adjudicate a failing Verified By test against its requirement:
+              re-run the spec to confirm, re-drive the capability, and report
+              STALE TEST (capability still verifies — repair candidate compiled),
+              PRODUCT REGRESSION (its outcomes can no longer be driven), or
+              INCONCLUSIVE. The exit code is the verdict.
 
 Coverage options:
   --graph-file <path>   Read a 'rac export --graph' JSON file (primary).
@@ -97,6 +107,18 @@ qa options:
   --repo <owner/name>   Target repository for the write-back (required with --propose).
   --base <branch>       Base branch the write-back PR targets (default: main).
 
+triage options:
+  --graph-file <path>   | --corpus <dir>   Coverage source (one required).
+  --capability <id>     The capability whose verifying test failed (required).
+  --url <url>           Product entry point the re-drive starts from (required).
+  --spec <path>         Which verifying spec to adjudicate (required only when
+                        the capability has more than one).
+  --goal <text>         Goal override (default: derived from the requirement).
+  --n <count>           Fidelity re-runs the repair candidate must pass (default: 3).
+  --json                Emit the stable machine-readable verdict.
+  (--target-name, --base-url, --max-steps, --out-dir, --allow-shell,
+   --allow-host, --verbose as under qa.)
+
 scoped qa options (with --config):
   --config <path>       Path map: which capabilities each changed file touches.
   --changed <a,b,c>     Comma-separated changed files (else --base-ref).
@@ -119,9 +141,12 @@ Options:
   --version, -v         Print the version.
 
 Exit codes:
-  0  success (everything verified, or the driven test is stable)
-  1  not verified (unverified capabilities, or an unstable test)
+  0  success (everything verified, the driven test is stable, or triage found
+     a stale test / could not reproduce the failure)
+  1  not verified (unverified capabilities, an unstable test, or a triage
+     PRODUCT REGRESSION verdict)
   2  usage or parse error
+  3  triage was inconclusive (infrastructure failure or an unstable repair)
 `;
 
 class UsageError extends Error {}
@@ -807,6 +832,233 @@ async function runScopedCommand(argv: string[]): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// triage
+// ---------------------------------------------------------------------------
+
+export interface TriageArgs {
+  graphFile?: string;
+  corpus?: string;
+  capability: string;
+  spec?: string;
+  url: string;
+  goal?: string;
+  targetName: string;
+  baseUrl: string;
+  n: number;
+  maxSteps?: number;
+  outDir: string;
+  allowShell: boolean;
+  allowedHosts: string[];
+  verbose: boolean;
+  json: boolean;
+}
+
+/** Parse `triage` arguments. Pure and exported so it is unit-testable. */
+export function parseTriageArgs(argv: string[]): TriageArgs {
+  const raw: Partial<TriageArgs> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    switch (arg) {
+      case "--graph-file":
+        raw.graphFile = requireValue(argv[++i], "--graph-file");
+        break;
+      case "--corpus":
+        raw.corpus = requireValue(argv[++i], "--corpus");
+        break;
+      case "--capability":
+        raw.capability = requireValue(argv[++i], "--capability");
+        break;
+      case "--spec":
+        raw.spec = requireValue(argv[++i], "--spec");
+        break;
+      case "--url":
+        raw.url = requireValue(argv[++i], "--url");
+        break;
+      case "--goal":
+        raw.goal = requireValue(argv[++i], "--goal");
+        break;
+      case "--target-name":
+        raw.targetName = requireValue(argv[++i], "--target-name");
+        break;
+      case "--base-url":
+        raw.baseUrl = requireValue(argv[++i], "--base-url");
+        break;
+      case "--n":
+        raw.n = parsePositiveInt(argv[++i], "--n");
+        break;
+      case "--max-steps":
+        raw.maxSteps = parsePositiveInt(argv[++i], "--max-steps");
+        break;
+      case "--out-dir":
+        raw.outDir = requireValue(argv[++i], "--out-dir");
+        break;
+      case "--allow-shell":
+        raw.allowShell = true;
+        break;
+      case "--allow-host":
+        raw.allowedHosts ??= [];
+        raw.allowedHosts.push(requireValue(argv[++i], "--allow-host"));
+        break;
+      case "--verbose":
+        raw.verbose = true;
+        break;
+      case "--json":
+        raw.json = true;
+        break;
+      default:
+        throw new UsageError(`unknown option '${arg}'`);
+    }
+  }
+
+  if (!raw.graphFile && !raw.corpus) {
+    throw new UsageError("triage requires --graph-file <path> or --corpus <dir>");
+  }
+  if (raw.graphFile && raw.corpus) {
+    throw new UsageError("pass only one of --graph-file or --corpus");
+  }
+  if (!raw.capability) throw new UsageError("triage requires --capability <id>");
+  if (!raw.url) throw new UsageError("triage requires --url <url>");
+
+  return {
+    ...(raw.graphFile !== undefined ? { graphFile: raw.graphFile } : {}),
+    ...(raw.corpus !== undefined ? { corpus: raw.corpus } : {}),
+    capability: raw.capability,
+    ...(raw.spec !== undefined ? { spec: raw.spec } : {}),
+    url: raw.url,
+    ...(raw.goal !== undefined ? { goal: raw.goal } : {}),
+    targetName: raw.targetName ?? "local",
+    baseUrl: raw.baseUrl ?? raw.url,
+    n: raw.n ?? 3,
+    ...(raw.maxSteps !== undefined ? { maxSteps: raw.maxSteps } : {}),
+    outDir: raw.outDir ?? "tests/generated",
+    allowShell: raw.allowShell ?? false,
+    allowedHosts: raw.allowedHosts ?? [],
+    verbose: raw.verbose ?? false,
+    json: raw.json ?? false,
+  };
+}
+
+/** Exit code for a triage verdict: the code IS the machine contract. */
+export function triageExitCode(result: TriageResult): number {
+  switch (result.verdict.kind) {
+    case "not_reproducible":
+    case "stale_test":
+      return EXIT_OK;
+    case "product_regression":
+      return EXIT_UNVERIFIED;
+    case "inconclusive":
+      return EXIT_INCONCLUSIVE;
+  }
+}
+
+/** Render a triage result for humans: the verdict, then the evidence. */
+export function renderTriageResult(result: TriageResult): string {
+  const lines = [
+    `Capability: ${result.capability.id} — ${result.capability.title}`,
+    `Verifying spec: ${result.oldSpec}` +
+      (result.oldRun ? ` (re-run: ${result.oldRun.status})` : " (could not run)"),
+  ];
+  if (result.drive) {
+    const stop =
+      result.drive.stopReason === "finished"
+        ? "finished"
+        : result.drive.stopReason === "gave_up"
+          ? "gave up"
+          : "stopped at step budget";
+    lines.push(`Re-drive: ${result.drive.steps} step(s), ${stop}`);
+  }
+  switch (result.verdict.kind) {
+    case "not_reproducible":
+      lines.push("Verdict: NOT REPRODUCIBLE — the verifying spec passes against this target; nothing to triage.");
+      break;
+    case "stale_test":
+      lines.push(
+        "Verdict: STALE TEST — the capability still verifies; the committed spec is out of date.",
+        `Repair candidate: ${result.verdict.candidate.specPath}`,
+        `Fidelity: ${result.verdict.fidelity.passed}/${result.verdict.fidelity.attempts} re-runs green`,
+        "Next: review the candidate and replace the stale spec (automated repair PR lands in a later slice).",
+      );
+      break;
+    case "product_regression":
+      lines.push(
+        "Verdict: PRODUCT REGRESSION — the requirement's outcomes could not be driven.",
+        `Reason: ${result.verdict.reason}`,
+      );
+      break;
+    case "inconclusive":
+      lines.push("Verdict: INCONCLUSIVE — no confident adjudication.", `Reason: ${result.verdict.reason}`);
+      break;
+  }
+  return lines.join("\n");
+}
+
+/** The stable machine contract for `triage --json`. */
+export function triageToJson(result: TriageResult): string {
+  return JSON.stringify(
+    {
+      capability: { id: result.capability.id, title: result.capability.title },
+      oldSpec: result.oldSpec,
+      ...(result.oldRun !== undefined ? { oldRunStatus: result.oldRun.status } : {}),
+      verdict: result.verdict.kind,
+      ...(result.verdict.kind === "product_regression" || result.verdict.kind === "inconclusive"
+        ? { reason: result.verdict.reason }
+        : {}),
+      ...(result.verdict.kind === "stale_test"
+        ? {
+            candidateSpec: result.verdict.candidate.specPath,
+            fidelity: { passed: result.verdict.fidelity.passed, attempts: result.verdict.fidelity.attempts },
+          }
+        : {}),
+      ...(result.drive !== undefined
+        ? { drive: { steps: result.drive.steps, stopReason: result.drive.stopReason } }
+        : {}),
+    },
+    null,
+    2,
+  );
+}
+
+async function runTriageCommand(argv: string[]): Promise<number> {
+  const args = parseTriageArgs(argv);
+  const model = resolveModel();
+
+  const graph = args.graphFile
+    ? await loadGraphFromFile(args.graphFile)
+    : await loadGraphFromCorpus(args.corpus!);
+
+  const target: RunTarget = { name: args.targetName, baseURL: args.baseUrl };
+  const deps: TriageDeps = {
+    drive: browserDrive(model, { verbose: args.verbose }),
+    compiler: new CodegenCompiler({ outDir: args.outDir }),
+    runner: new PlaywrightRunner(),
+    learning: new FileLearningStore(),
+  };
+
+  let result: TriageResult;
+  try {
+    result = await runTriage(deps, {
+      graph,
+      capabilityId: args.capability,
+      ...(args.spec !== undefined ? { spec: args.spec } : {}),
+      startUrl: args.url,
+      ...(args.goal !== undefined ? { goal: args.goal } : {}),
+      target,
+      n: args.n,
+      ...(args.maxSteps !== undefined ? { maxSteps: args.maxSteps } : {}),
+      ...(args.allowShell ? { allowShell: true } : {}),
+      ...(args.allowedHosts.length > 0 ? { allowedHosts: args.allowedHosts } : {}),
+    });
+  } catch (err) {
+    // Caller-fixable input problems share the usage exit code.
+    if (err instanceof TriageInputError) throw new UsageError(err.message);
+    throw err;
+  }
+
+  process.stdout.write((args.json ? triageToJson(result) : renderTriageResult(result)) + "\n");
+  return triageExitCode(result);
+}
+
+// ---------------------------------------------------------------------------
 // dispatch
 // ---------------------------------------------------------------------------
 
@@ -840,6 +1092,8 @@ export async function main(argv: string[]): Promise<number> {
       case "qa":
       case "verify":
         return await runQaCommand(rest);
+      case "triage":
+        return await runTriageCommand(rest);
       default:
         process.stderr.write(`unknown command '${command}'\n\n${USAGE}`);
         return EXIT_USAGE;
