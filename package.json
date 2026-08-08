@@ -37,8 +37,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/itsthelore/proofkeeper.git"
+    "url": "https://github.com/asdecided/proofkeeper.git"
   },
+  "homepage": "https://asdecided.com/docs/ecosystem/",
   "publishConfig": {
     "access": "public"
   },
